@@ -9,15 +9,15 @@ const byte A_PUL=2, B_PUL=3, A_DIR=5, B_DIR=6, SERVO_PIN=9;
 
 const bool INVERT_A=false, INVERT_B=false;
 
-const int OPEN_PULSE=80, CLOSE_PULSE=180; // Preserved angles (degrees)
+const int OPEN_PULSE=115, CLOSE_PULSE=180; // Preserved angles (degrees)
 
 const float BED_X_MM = 1500, BED_Y_MM = 1500, STEPS_PER_MM = 6.7546;
 
 const float START_X_MM=BED_X_MM/2, START_Y_MM=BED_Y_MM/2;
 
-const float MAX_SPEED_MM_S = 160;
-const float MIN_SPEED_MM_S = 80;
-const float ACCEL_MM_S2=80, TARGET_GAIN=2;
+const float MAX_SPEED_MM_S = 300;
+const float MIN_SPEED_MM_S = 150;
+const float ACCEL_MM_S2=200, TARGET_GAIN=3;
 
 const unsigned long WATCHDOG_MS=700;
 
