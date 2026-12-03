@@ -1,7 +1,7 @@
 """CoreXY hand control with a calibrated, fixed control rectangle.
 Install: python3 -m pip install opencv-python mediapipe pyserial numpy
 Place gesture_recognizer.task beside this file.
-C: calibrate/recalibrate while idle; E: enable; D: disable; Q: stop and quit.
+C: calibrate; open palm: auto-enable/resume; E: release manual pause; D: pause; Q: stop and quit.
 Exiting stops the gantry in place; Arduino servo angles are unchanged.
 Start the physical carriage at START_X_MM, START_Y_MM before connecting.
 REQUIRES CoreXY_Continuous.ino at 115200 baud (old firmware is incompatible).
@@ -85,10 +85,11 @@ else:
 busy = False
 serial_buffer = ""
 motion_enabled = False
+manual_pause = False  # D pauses until E or a successful recalibration
 position_known = True  # Manual starting-position assumption; see file header.
 position_received = False
 move_sent_time = 0.0
-control_status = "Press C to calibrate, then open palm and press E"
+control_status = "Press C to calibrate, then open your palm"
 
 
 # --- Gantry settings ---
@@ -101,6 +102,8 @@ START_Y_MM = BED_Y_MM / 2   # script starts (default: the middle)
 REACH_X = 4.0               # hand units from the bed centre to its left/right edge
 REACH_Y = 3.0               # hand units from the bed centre to its top/bottom edge
 TARGET_SMOOTHING = 0.3      # 0-1: lower = smoother but slower to react
+HAND_DEADBAND_PX = 12.0     # Ignore shaking within this radius of last accepted point
+accepted_hand_position = None
 
 # --- Motion settings ---
 # No small-move splitting: continuous Arduino firmware follows absolute targets.
@@ -138,6 +141,13 @@ options = mp.tasks.vision.GestureRecognizerOptions(
     running_mode=mp.tasks.vision.RunningMode.VIDEO,
     num_hands=1,
 )
+
+
+def accept_hand_position(px, py, previous, threshold):
+    """Ignore small displacement; slow deliberate movement still accumulates."""
+    if previous is None or math.hypot(px-previous[0], py-previous[1]) >= threshold:
+        return (px, py)
+    return previous
 
 
 # Open palm detection code block
@@ -243,7 +253,7 @@ def read_status():
             bx, by, spm = map(float, fields[1:])
             if abs(bx-BED_X_MM)>0.01 or abs(by-BED_Y_MM)>0.01:
                 raise RuntimeError("Python and Arduino workspace dimensions differ")
-            if abs(spm-6.7546)>0.001:
+            if abs(spm-13.5092)>0.001:
                 raise RuntimeError("Arduino calibration differs from expected 3.3773")
             configuration_ok = True
         elif fields[0] == "POS":
@@ -358,7 +368,7 @@ try:
                 last_servo_command = candidate_command
                 if candidate_command == "L":
                     motion_enabled = False
-                    control_status = "Servo closed: open palm and press E to resume"
+                    control_status = "Servo closed: open your palm to resume"
             # !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
 
 
@@ -369,6 +379,10 @@ try:
                 hand = result.hand_landmarks[0]
                 palm = hand[9]
                 px, py = palm.x * width, palm.y * height
+                accepted_hand_position = accept_hand_position(
+                    px, py, accepted_hand_position, HAND_DEADBAND_PX
+                )
+                px, py = accepted_hand_position
                 last_hand_time = now
                 if anchor is not None:
                     raw_x = origin[0] + (px-anchor[0])/ruler*MM_PER_HAND_X
@@ -378,10 +392,11 @@ try:
                     target_x += TARGET_SMOOTHING * (raw_x-target_x)
                     target_y += TARGET_SMOOTHING * (raw_y-target_y)
             else:
-                # Let at most the current small move finish. Require E to resume.
+                accepted_hand_position = None
+                # Tracking loss pauses motion; a confirmed open palm can resume it.
                 if motion_enabled:
                     motion_enabled = False
-                    control_status = "Hand lost: paused; press E to resume"
+                    control_status = "Hand lost: paused; show an open palm to resume"
 
             # Target streaming does NOT wait for a completed movement.
             if arduino is not None:
@@ -393,6 +408,20 @@ try:
                     motion_enabled = False
                     position_known = False
                     control_status = "Arduino status lost; movement stopped"
+                # Re-arm from a confirmed open palm, without requiring E.
+                # Manual pause, missing calibration, and faults still block motion.
+                auto_enable = (
+                    not manual_pause and anchor is not None
+                    and position_known and hand_visible and not firmware_fault
+                    and now-last_status <= STATUS_TIMEOUT
+                    and candidate_command == "H"
+                    and now-candidate_since >= GESTURE_HOLD_SECONDS
+                    and last_servo_command == "H"
+                )
+                if auto_enable and not motion_enabled:
+                    motion_enabled = True
+                    control_status = "Enabled by open palm"
+
                 permitted = (motion_enabled and position_known and hand_visible
                              and anchor is not None and last_servo_command == "H"
                              and servo_command == "H" and not firmware_fault)
@@ -546,7 +575,7 @@ try:
             # !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
             cv2.putText(frame, control_status, (20, height - 50),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 255), 1)
-            cv2.putText(frame, "C: calibrate | E: enable | D: disable | Q: quit",
+            cv2.putText(frame, "C: calibrate | Open palm: run | D: pause | E: resume | Q: quit",
                         (20, height - 75), cv2.FONT_HERSHEY_SIMPLEX,
                         0.8, (255, 255, 255), 1)
             cv2.imshow("CoreXY hand control", frame)
@@ -555,10 +584,11 @@ try:
             if key == ord("q"):
                 break
             elif key == ord("d"):
-                # Pause without interrupting the current bounded move.
+                manual_pause = True
                 motion_enabled = False
-                control_status = "Disabled; current move will finish"
+                control_status = "Manually paused: press E or recalibrate with C"
             elif key == ord("c"):
+                manual_pause = True
                 motion_enabled = False
                 if busy:
                     control_status = "Wait for current move, then press C again"
@@ -585,14 +615,18 @@ try:
                                                 width-margin-right_extent)),
                                   float(np.clip(py, margin+top_extent,
                                                 height-margin-bottom_extent))]
+                        accepted_hand_position = (px, py)
                         target_x, target_y = gantry_x, gantry_y
-                        control_status = "Calibrated: open palm, then press E"
+                        manual_pause = False
+                        candidate_since = now  # Require a fresh stable hold after calibration.
+                        control_status = "Calibrated: open your palm to enable"
             elif key == ord("e"):
                 if (not busy and position_known and anchor is not None
                     and hand_visible and last_servo_command == "H"
                     and servo_command == "H"):
-                    motion_enabled = True
-                    control_status = "Enabled"
+                    manual_pause = False
+                    candidate_since = now
+                    control_status = "Manual pause released: hold your palm open"
                 else:
                     control_status = "Need calibration, known idle position, and open palm"
 
